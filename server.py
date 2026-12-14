@@ -11,22 +11,10 @@ import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
-from app.core.config import APP_VERSION, BIND_ADDRESS, PORT, CURRENT_DIR, DATA_DIR
+from app.core.config import APP_VERSION, BIND_ADDRESS, PORT, CURRENT_DIR
 from app.market.history import ensure_data_storage, read_history, read_history_bytes
 from app.market.quotes import get_market_data, discover_etfs_online, refresh_symbols, start_daily_collector_daemon
 from app.signals.nasdaq import get_fear_greed_data, get_valuation_data, get_nasdaq_dca_data, dca_evaluator_daemon
-from app.a_share.volume import (
-    get_a_share_volume_payload,
-    get_available_dates as get_a_share_available_dates,
-    start_a_share_volume_daemon,
-    ensure_volume_storage,
-    configure as configure_a_share_volume,
-)
-from app.a_share.daily import (
-    configure as configure_a_share_daily,
-    get_daily_history_payload,
-    start_a_share_daily_daemon,
-)
 
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
@@ -114,27 +102,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                               disposition='attachment; filename="crossetf_history_daily.json"')
             return
 
-        if req_path in ["/api/a-share-volume", "/api/a-share-volume/"]:
-            data = get_a_share_volume_payload(target_date=query.get("date", [None])[0])
-            self.send_json(data, data.get("code", 200), allow_nan=False)
-            return
-
-        if req_path in ["/api/a-share-volume/daily", "/api/a-share-volume/daily/"]:
-            data = get_daily_history_payload(start=query.get("start", [None])[0],
-                                            end=query.get("end", [None])[0])
-            self.send_json(data, data.get("code", 200), allow_nan=False)
-            return
-
-        if req_path in ["/api/a-share-volume/dates", "/api/a-share-volume/dates/"]:
-            self.send_json({"code": 200, "dates": get_a_share_available_dates()})
-            return
-
         if req_path == "/health":
             self.send_content(b'{"status": "ok"}', "application/json")
-            return
-
-        if req_path in ["/volume", "/volume/", "/a-share-volume.html"]:
-            self.serve_static("a-share-volume.html", "text/html; charset=utf-8")
             return
 
         if req_path in ["/", "/index.html"]:
@@ -172,23 +141,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 def run_server():
-    configure_a_share_volume(DATA_DIR)
-    configure_a_share_daily(DATA_DIR)
     ensure_data_storage()
-    ensure_volume_storage()
     print("🔍 正在在线检测并同步 ETF 标的池...")
     discover_etfs_online()
     start_daily_collector_daemon()
     threading.Thread(target=dca_evaluator_daemon, daemon=True, name="DcaEvaluatorDaemon").start()
-    start_a_share_volume_daemon()
-    start_a_share_daily_daemon()
     httpd = ThreadedHTTPServer((BIND_ADDRESS, PORT), DashboardHandler)
     print("=" * 60)
     print(f"🚀 CrossETF 跨境ETF实时溢价追踪服务已启动！[{APP_VERSION}]")
     print(f"👉 本地访问地址: http://127.0.0.1:{PORT}")
-    print(f"👉 A股成交观察页: http://127.0.0.1:{PORT}/volume")
     print(f"👉 实时行情 API: http://127.0.0.1:{PORT}/api/quotes")
-    print(f"👉 A股成交 API: http://127.0.0.1:{PORT}/api/a-share-volume")
     print(f"👉 估值观察 API: http://127.0.0.1:{PORT}/api/nasdaq-valuation")
     print(f"👉 市场情绪 API: http://127.0.0.1:{PORT}/api/fear-greed")
     print(f"👉 历史归档 API: http://127.0.0.1:{PORT}/api/history")

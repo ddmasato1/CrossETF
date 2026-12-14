@@ -7,7 +7,6 @@
 | `acceptance/` | 核心业务与页面结构综合验收 |
 | `market/` | 行情并发、原油、ETF年初至今涨幅 |
 | `signals/` | 每日定投状态机、确认次数与持久化恢复 |
-| `a_share/` | 分钟成交额、日线、腾讯解析、限频与备用源 |
 | `http/` | 路由、查询参数、状态码、历史下载及接口隔离 |
 | `core/` | JSON原子写入、失败恢复与并发文件事务 |
 
@@ -22,7 +21,6 @@
 单独执行某类或某个测试模块时，同样从项目根目录使用包路径：
 
 ```bash
-python3 -m unittest discover -s tests/a_share -t . -v
 python3 -m unittest -v tests.http.test_routes
 python3 -m tests.acceptance.test_review_criteria
 python3 -m tests.market.test_market_concurrency

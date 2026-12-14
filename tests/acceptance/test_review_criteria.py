@@ -20,16 +20,50 @@ import os
 import sys
 import json
 import math
+import subprocess
 import urllib.parse
 import inspect
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 from app.market import history as closing_history
 from app.market import quotes as market_data
 from app.signals import nasdaq as server
 from app.core.config import CURRENT_DIR
 from server import DashboardHandler
+
+
+def _build_tc_quote(symbol, price="", iopv="", iopv_prem="", nav="", vol="100", amt="5000", suspended=""):
+    fields = [""] * 82
+    fields[2] = symbol[2:]
+    fields[3] = price
+    fields[30] = "20261106150000"
+    fields[36] = vol
+    fields[37] = amt
+    fields[40] = suspended
+    fields[77] = iopv_prem
+    fields[78] = iopv
+    fields[81] = nav
+    return f'v_{symbol}="' + "~".join(fields) + '";'
+
+
+def _run_market_payload(broad_items, tc_lines, *, sina_raw="", sector_items=None, sp500_items=None):
+    registry = {
+        "status": "online_fresh",
+        "status_desc": "test",
+        "cached_date": "2026-11-06",
+        "updated_at": "15:00:00",
+        "broad_etfs": broad_items,
+        "sector_etfs": sector_items or [],
+        "sp500_etfs": sp500_items or [],
+    }
+    tc_raw = "\n".join(tc_lines)
+    with patch.object(market_data, "cache_data", {"timestamp": 0, "payload": None}), \
+         patch.object(market_data, "discover_etfs_online", return_value=registry), \
+         patch.object(market_data, "record_daily_history"), \
+         patch.object(market_data, "fetch_url", side_effect=lambda url, **kw: tc_raw if "qt.gtimg" in url else sina_raw):
+        return market_data.get_market_data(force=True)
 
 def run_tests():
     print("=" * 60)
@@ -89,80 +123,136 @@ def run_tests():
     print("✅ 测试 3 通过: NQ/ES 分别缺失解耦与汇率全局熔断生效")
 
     # -------------------------------------------------------------
-    # 测试 4: 零成交量但有效价格 vs 价格缺失 vs 净值缺失
+    # 测试 4: 真实行情估值分流（官方 IOPV 优先、nav_fallback、零成交量、缺失与宏观隔离）
     # -------------------------------------------------------------
-    # 模拟估值计算
-    def mock_eval(price, nav, sf, is_sector=False):
-        if is_sector:
-            return "unsupported_index", None, None
-        if price is None or price <= 0:
-            return "missing_quote", None, None
-        if nav is None or nav <= 0:
-            return "missing_nav", None, None
-        if sf is None or sf <= 0:
-            return "missing_macro", None, None
-        
-        est = round(nav * sf, 4)
-        prem = round(((price - est) / est) * 100.0, 2)
-        return "nav_unverified", est, prem
+    broad_cases = [
+        {"code": "513100", "name": "纳指官方溢价", "symbol": "sh513100", "index_name": "纳斯达克100"},
+        {"code": "513110", "name": "纳指IOPV手算", "symbol": "sh513110", "index_name": "纳斯达克100"},
+        {"code": "159941", "name": "零成交有效价", "symbol": "sz159941", "index_name": "纳斯达克100"},
+        {"code": "159632", "name": "公布净值回退", "symbol": "sz159632", "index_name": "纳斯达克100"},
+        {"code": "159501", "name": "无现价", "symbol": "sz159501", "index_name": "纳斯达克100"},
+        {"code": "513300", "name": "双净值缺失", "symbol": "sh513300", "index_name": "纳斯达克100"},
+    ]
+    tc_cases = [
+        _build_tc_quote("sh513100", price="1.650", iopv="1.5000", iopv_prem="10.00", nav="1.4500"),
+        _build_tc_quote("sh513110", price="1.650", iopv="1.5000", iopv_prem="", nav="1.4500"),
+        _build_tc_quote("sz159941", price="1.200", iopv="1.0000", iopv_prem="", nav="0.9800", vol="0", amt="0"),
+        _build_tc_quote("sz159632", price="1.200", iopv="", iopv_prem="", nav="1.0000"),
+        _build_tc_quote("sz159501", price="0", iopv="1.5000", iopv_prem="", nav="1.4000"),
+        _build_tc_quote("sh513300", price="1.200", iopv="", iopv_prem="", nav=""),
+    ]
+    payload_no_macro = _run_market_payload(broad_cases, tc_cases)
+    by_code = {item["code"]: item for item in payload_no_macro["nasdaq100_etfs"]}
 
-    # 零成交量但价格正常
-    st, est, prem = mock_eval(price=1.200, nav=1.000, sf=1.100)
-    assert st == "nav_unverified" and prem is not None, "价格有效时应可计算参考估值"
+    assert by_code["513100"]["val_status"] == "official_iopv"
+    assert by_code["513100"]["est_realtime"] == 1.5 and by_code["513100"]["est_premium"] == 10.0
+    assert by_code["513110"]["val_status"] == "official_iopv" and by_code["513110"]["est_premium"] == 10.0
+    assert by_code["159941"]["val_status"] == "official_iopv" and by_code["159941"]["est_premium"] == 20.0
+    assert by_code["159941"]["amount_wan"] == 0.0
+    assert by_code["159632"]["val_status"] == "nav_fallback"
+    assert by_code["159632"]["est_realtime"] == 1.0 and by_code["159632"]["est_premium"] == 20.0
+    assert by_code["159501"]["val_status"] == "missing_quote" and by_code["159501"]["est_premium"] is None
+    assert by_code["513300"]["val_status"] == "missing_nav"
+    assert by_code["513300"]["est_realtime"] is None and by_code["513300"]["est_premium"] is None
 
-    # 净值缺失 (<= 0)
-    st, est, prem = mock_eval(price=1.200, nav=0.0, sf=1.100)
-    assert st == "missing_nav" and prem is None, "净值缺失不能回退到 IOPV，必须置空"
-
-    # 价格缺失 (<= 0)
-    st, est, prem = mock_eval(price=0.0, nav=1.000, sf=1.100)
-    assert st == "missing_quote" and prem is None, "价格缺失必须置空"
-
-    # 行业 ETF 保守处理
-    st, est, prem = mock_eval(price=1.200, nav=1.000, sf=1.100, is_sector=True)
-    assert st == "unsupported_index" and prem is None, "行业 ETF 必须标记 unsupported_index 且置空"
-    print("✅ 测试 4 通过: 零成交量不阻断有效价格，净值/现价缺失正确置空，行业保守处理生效")
+    # 期货与汇率波动绝不修正 ETF 动态净值或溢价
+    macro_sina = '\n'.join([
+        'var hq_str_hf_NQ="21000.0,0,0,0,0,0,0,20000.0";',
+        'var hq_str_fx_susdcnh="7.2500,0,0,0,0,0,0,0,7.2000";',
+    ])
+    payload_with_macro = _run_market_payload(broad_cases, tc_cases, sina_raw=macro_sina)
+    by_code_macro = {item["code"]: item for item in payload_with_macro["nasdaq100_etfs"]}
+    for code in ("513100", "513110", "159632"):
+        assert by_code_macro[code]["est_realtime"] == by_code[code]["est_realtime"]
+        assert by_code_macro[code]["est_premium"] == by_code[code]["est_premium"]
+    print("✅ 测试 4 通过: 真实行情 IOPV 优先、nav_fallback、零成交、缺失与宏观隔离生效")
 
     # -------------------------------------------------------------
-    # 测试 5: 合法 0.0% 溢价保留
+    # 测试 5: 合法 0.0% 溢价保留（真实行情解析）
     # -------------------------------------------------------------
-    st, est, prem = mock_eval(price=1.100, nav=1.000, sf=1.100)
-    assert st == "nav_unverified"
-    assert prem == 0.0, f"现价等于 EST 时溢价率应为 0.0，实际为 {prem}"
-    assert prem is not None, "0.0% 是合法有效值，绝不能被当成 None"
+    zero_items = [
+        {"code": "513100", "name": "官方零溢价", "symbol": "sh513100", "index_name": "纳斯达克100"},
+        {"code": "513110", "name": "手算零溢价", "symbol": "sh513110", "index_name": "纳斯达克100"},
+    ]
+    zero_tc = [
+        _build_tc_quote("sh513100", price="1.500", iopv="1.5000", iopv_prem="0.00"),
+        _build_tc_quote("sh513110", price="1.500", iopv="1.5000", iopv_prem=""),
+    ]
+    zero_payload = _run_market_payload(zero_items, zero_tc)
+    for item in zero_payload["nasdaq100_etfs"]:
+        assert item["val_status"] == "official_iopv"
+        assert item["est_premium"] == 0.0 and item["est_premium"] is not None, "0.0% 溢价不得被当成 None"
     print("✅ 测试 5 通过: 合法 0.0% 溢价精确保留")
 
     # -------------------------------------------------------------
-    # 测试 6: 沉底排序与全无效统计输出
+    # 测试 6: 沉底排序（真实后端统计 + 前端 sortEtfList 跨列沉底）与全无效输出
     # -------------------------------------------------------------
-    mock_etfs = [
-        {"code": "A", "est_premium": None},
-        {"code": "B", "est_premium": 5.2},
-        {"code": "C", "est_premium": 0.0},  # 合法 0.0%
-        {"code": "D", "est_premium": None},
-        {"code": "E", "est_premium": 1.5},
+    sort_items = [
+        {"code": "159632", "name": "缺现价", "symbol": "sz159632", "index_name": "纳斯达克100"},
+        {"code": "513110", "name": "高溢价", "symbol": "sh513110", "index_name": "纳斯达克100"},
+        {"code": "513100", "name": "零溢价", "symbol": "sh513100", "index_name": "纳斯达克100"},
+        {"code": "513300", "name": "缺净值", "symbol": "sh513300", "index_name": "纳斯达克100"},
+        {"code": "159941", "name": "低溢价", "symbol": "sz159941", "index_name": "纳斯达克100"},
     ]
+    sort_tc = [
+        _build_tc_quote("sz159632", price="", iopv="1.5000", vol="0", amt="0"),
+        _build_tc_quote("sh513110", price="1.052", iopv="1.0000", iopv_prem="5.20"),
+        _build_tc_quote("sh513100", price="1.000", iopv="1.0000", iopv_prem="0.00"),
+        _build_tc_quote("sh513300", price="1.010", iopv="", nav=""),
+        _build_tc_quote("sz159941", price="1.015", iopv="1.0000", iopv_prem="1.50"),
+    ]
+    sort_payload = _run_market_payload(sort_items, sort_tc)
+    codes_order = [x["code"] for x in sort_payload["nasdaq100_etfs"]]
+    assert codes_order[:3] == ["513100", "159941", "513110"], f"有效标的应按溢价升序排列: {codes_order}"
+    assert set(codes_order[3:]) == {"159632", "513300"}, f"无效标的必须沉底: {codes_order}"
+    assert sort_payload["macro"]["avg_premium"] == round((0.0 + 1.5 + 5.2) / 3, 2)
+    assert sort_payload["macro"]["min_premium_etf"]["code"] == "513100"
+    assert sort_payload["macro"]["max_premium_etf"]["code"] == "513110"
 
-    valid = [x for x in mock_etfs if x["est_premium"] is not None]
-    invalid = [x for x in mock_etfs if x["est_premium"] is None]
-    valid.sort(key=lambda x: x["est_premium"])
-    res_asc = valid + invalid
-    assert [x["code"] for x in res_asc] == ["C", "E", "B", "A", "D"], f"升序排列失败: {res_asc}"
+    all_invalid_payload = _run_market_payload(
+        [
+            {"code": "159632", "name": "缺现价", "symbol": "sz159632", "index_name": "纳斯达克100"},
+            {"code": "513300", "name": "缺净值", "symbol": "sh513300", "index_name": "纳斯达克100"},
+        ],
+        [
+            _build_tc_quote("sz159632", price="", iopv="1.5000"),
+            _build_tc_quote("sh513300", price="1.010", iopv="", nav=""),
+        ],
+    )
+    assert all_invalid_payload["macro"]["avg_premium"] is None
+    assert all_invalid_payload["macro"]["min_premium_etf"] is None
+    assert all_invalid_payload["macro"]["max_premium_etf"] is None
 
-    # 降序沉底
-    valid.sort(key=lambda x: x["est_premium"], reverse=True)
-    res_desc = valid + invalid
-    assert [x["code"] for x in res_desc] == ["B", "E", "C", "A", "D"], f"降序沉底失败: {res_desc}"
-
-    # 全无效统计
-    all_invalid = [{"code": "X", "est_premium": None}, {"code": "Y", "est_premium": None}]
-    val_items = [x for x in all_invalid if x["est_premium"] is not None]
-    assert len(val_items) == 0
-    avg_p = round(sum(x["est_premium"] for x in val_items) / len(val_items), 2) if val_items else None
-    min_item = val_items[0] if val_items else None
-    max_item = val_items[-1] if val_items else None
-    assert avg_p is None and min_item is None and max_item is None, "全无效时均值与极值必须全为 None"
-    print("✅ 测试 6 通过: 升降序空值稳定沉底，全无效时均值/极值严格返回 None")
+    index_html_text = open(os.path.join(CURRENT_DIR, "static", "index.html"), "r", encoding="utf-8").read()
+    sort_start = index_html_text.index("const hasValidPrice =")
+    sort_end = index_html_text.index("const sortedList = computed", sort_start)
+    sort_snippet = index_html_text[sort_start:sort_end]
+    node_script = "\n".join([
+        "const assert = require('node:assert/strict');",
+        "let sortKey = { value: 'est_premium' };",
+        "let sortAsc = { value: true };",
+        sort_snippet,
+        "const rows = [",
+        "  { code: '159632', price: null, est_premium: null, amount_wan: 0.0, fee: '0.50%', ytd_change_pct: null },",
+        "  { code: '513870', price: 1.0, est_premium: 0.0, amount_wan: 0.0, fee: '0.15%', ytd_change_pct: 0.0 },",
+        "  { code: '513100', price: 2.0, est_premium: 5.2, amount_wan: 12000.5, fee: '0.60%', ytd_change_pct: 12.3 },",
+        "  { code: '159941', price: 1.5, est_premium: 1.5, amount_wan: 3500.0, fee: '0.80%', ytd_change_pct: null }",
+        "];",
+        "for (const key of ['est_premium', 'price', 'amount_wan', 'fee', 'ytd_change_pct']) {",
+        "  for (const asc of [true, false]) {",
+        "    sortKey.value = key; sortAsc.value = asc;",
+        "    const out = sortEtfList(rows);",
+        "    assert.equal(out[out.length - 1].code, '159632', `missing price must sink for ${key} asc=${asc}`);",
+        "  }",
+        "}",
+        "sortKey.value = 'amount_wan'; sortAsc.value = true;",
+        "assert.deepEqual(sortEtfList(rows).map(r => r.code), ['513870', '159941', '513100', '159632']);",
+        "sortKey.value = 'ytd_change_pct'; sortAsc.value = true;",
+        "assert.deepEqual(sortEtfList(rows).map(r => r.code), ['513870', '513100', '159941', '159632']);",
+    ])
+    res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert res.returncode == 0, f"前端 sortEtfList 校验失败: {res.stderr}"
+    print("✅ 测试 6 通过: 后端统计与前端多列升降序空值/缺现价稳定沉底，全无效严格返回 None")
 
     # 7. 测试每日收盘历史沉淀与幂等性
     test_hist_file = os.path.join(CURRENT_DIR, "test_history_tmp.json")
@@ -392,10 +482,36 @@ def run_tests():
     assert mock_parse_suspended([""] * 10) is False, "短字段必须安全返回 False"
     assert mock_parse_suspended(None) is False, "None 字段必须安全返回 False"
 
-    # 2. 前端界面标记验证
+    # 2. 真实行情停牌解析（不阻断 IOPV 估值）及收盘归档隔离
+    susp_payload = _run_market_payload(
+        [
+            {"code": "513100", "name": "停牌大写", "symbol": "sh513100", "index_name": "纳斯达克100"},
+            {"code": "159941", "name": "停牌小写", "symbol": "sz159941", "index_name": "纳斯达克100"},
+            {"code": "513110", "name": "正常交易", "symbol": "sh513110", "index_name": "纳斯达克100"},
+        ],
+        [
+            _build_tc_quote("sh513100", price="1.650", iopv="1.5000", iopv_prem="10.00", suspended="S"),
+            _build_tc_quote("sz159941", price="1.650", iopv="1.5000", iopv_prem="10.00", suspended="s"),
+            _build_tc_quote("sh513110", price="1.650", iopv="1.5000", iopv_prem="10.00", suspended=""),
+        ],
+    )
+    susp_by_code = {x["code"]: x for x in susp_payload["nasdaq100_etfs"]}
+    assert susp_by_code["513100"]["is_suspended"] is True and susp_by_code["513100"]["est_premium"] == 10.0
+    assert susp_by_code["159941"]["is_suspended"] is True and susp_by_code["159941"]["val_status"] == "official_iopv"
+    assert susp_by_code["513110"]["is_suspended"] is False
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_hist = os.path.join(tmpdir, "history.json")
+        with patch.object(closing_history, "HISTORY_FILE", tmp_hist):
+            closing_history.record_daily_history(susp_payload)
+            saved_hist = json.load(open(tmp_hist, "r", encoding="utf-8"))
+        day_entry = next(iter(saved_hist.values()))
+        assert all("is_suspended" not in etf for etf in day_entry["etfs"]), "收盘归档不得写入停牌状态"
+
+    # 3. 前端界面标记验证
     assert 'v-if="item.is_suspended"' in index_html, "前端模板必须包含 item.is_suspended 条件渲染"
     assert '临时停牌' in index_html, "前端模板必须包含 临时停牌 徽章提示"
-    print("✅ 测试 10 通过: ETF 停牌状态解析、越界安全容错与前端标识验证通过")
+    print("✅ 测试 10 通过: ETF 停牌状态解析、不阻断 IOPV、归档隔离与前端标识验证通过")
 
     # -------------------------------------------------------------
     # 测试 11: 美债收益率方案A (2Y/10Y/利差倒挂) 解析、熔断与前端展示
@@ -467,7 +583,6 @@ def run_tests():
     assert 'qqq_52w' not in market_source and 'usQQQ' not in market_source, "52周字段及QQQ额外请求必须移除"
     assert 'qqq_52w' not in index_html and 'pos_52w' not in index_html
     # 估值采用独立缓存：异常、冷却、重启、并发均不能改变定投计划。
-    from unittest.mock import patch
     from pathlib import Path
     from copy import deepcopy
     from datetime import datetime, timezone
