@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/) 规范，版本号遵循语义化版本 (SemVer)。
 
-## [未发布]
+## [v1.9.2] - 2026-12-14 (当前版本)
 
 ### 移除与修正
 - 彻底清理 A 股核心 ETF 成交观察功能：移除 `/volume` 独立页及首页入口、`/api/a-share-volume*` 接口、`app/a_share/` 模块、`tests/a_share/` 与相关路由回归、专题文档 `docs/a-share-etf-volume/` 及对应本地运行数据与临时脚本；保留 `v1.9.1` 精简 README 与模块化目录结构，跨境 ETF 行情、收盘归档、宏观与定投功能保持不变。
@@ -17,9 +17,9 @@
 
 ### 文档与验证状态
 - 补充交接与测试目录说明；README保留项目介绍、当前功能及Docker／Python部署方式。
-- 已通过全量回归45项（综合验收12项、行情并发5项、unittest 28项）、Python编译、Shell与首页内联JS语法检查以及本地Docker镜像重建与健康检查，合入`main`并推送仓库（版本号维持`v1.9.1`）。
+- 已通过全量回归45项（综合验收12项、行情并发5项、unittest 28项）、Python编译、Shell与首页内联JS语法检查以及本地Docker镜像重建与健康检查，合入`main`并发布`v1.9.2`。
 
-## [v1.9.1] - 2026-11-09 (当前版本)
+## [v1.9.1] - 2026-11-09
 
 ### 文档
 - README从272行精简为57行，仅保留项目介绍、当前功能及Docker／Python部署方式；版本更新和发布验证记录统一归入CHANGELOG，接口与维护细节通过handover及专题文档查阅。
