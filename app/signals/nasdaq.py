@@ -117,11 +117,12 @@ def normalize_fear_greed_payload(raw):
         if point_date >= cutoff
     ]
 
+    latest_score = round(latest_score, 1)
     rating, rating_label = classify_fear_greed(latest_score)
     as_of = _parse_iso_datetime(raw.get("asOf")) or latest_date.isoformat()
     return {
         "source": "feargreedflow",
-        "score": round(latest_score, 1),
+        "score": latest_score,
         "rating": rating,
         "rating_label": rating_label,
         "as_of": as_of,

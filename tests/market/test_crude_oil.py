@@ -21,7 +21,7 @@ class CrudeOilTests(unittest.TestCase):
              patch.object(server, 'fetch_url', side_effect=lambda url, **kw: raw if 'hq.sinajs' in url else '') as upstream:
             result = server.get_market_data(force=True)
             self.assertEqual(upstream.call_count, 2)
-            sina_url = upstream.call_args_list[1].args[0]
+            sina_url, = [call.args[0] for call in upstream.call_args_list if "hq.sinajs" in call.args[0]]
             self.assertIn('hf_CL,hf_OIL', sina_url)
             return result['macro']
 

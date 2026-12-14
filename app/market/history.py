@@ -2,14 +2,39 @@
 # -*- coding: utf-8 -*-
 """跨境ETF收盘档案的初始化、归档和只读查询。"""
 
+import math
 import os
 import sys
 import time
+from datetime import datetime
 
 from app.core.config import DATA_DIR
 from app.core.storage import file_lock, read_json, read_bytes, write_json, initialize_json
 
 HISTORY_FILE = os.path.join(DATA_DIR, "history_daily.json")
+GROUPS = (("nasdaq100_etfs", "nasdaq100"), ("sector_etfs", "nasdaq_tech"), ("sp500_etfs", "sp500"))
+
+# 仅记住已成功解析的交易日，缓存键包含原子替换后的文件标识。
+_known_days = (None, frozenset())
+
+
+def history_revision():
+    try:
+        stat = os.stat(HISTORY_FILE)
+    except OSError:
+        return None
+    return (HISTORY_FILE, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def _load_history():
+    global _known_days
+    revision = history_revision()
+    data = read_json(HISTORY_FILE, default={})
+    if not isinstance(data, dict):
+        raise ValueError("history must be an object")
+    _known_days = revision, frozenset(data)
+    return data
+
 
 def ensure_data_storage():
     """确保持久化数据目录存在，且冷启动时由种子模板初始化历史数据"""
@@ -23,119 +48,73 @@ def ensure_data_storage():
 
 
 def record_daily_history(payload):
-    """
-    静默沉淀每日收盘切片至 history_daily.json
-    - 条件：当前已到交易日收盘时间（15:00之后），且今日尚未归档
-    - 幂等性：同一交易日仅归档一次
-    - 安全性：写入临时文件后原子替换，防止断电导致 JSON 损坏
-    """
-    if not payload:
+    """至少一只有现价，所有报价时间须同一工作日且均收盘。未确认则等待下轮。"""
+    stamps = set()
+    for group, _ in GROUPS:
+        for item in (payload or {}).get(group) or []:
+            price = item.get("price")
+            if type(price) not in (float, int) or not math.isfinite(price) or price <= 0:
+                continue
+            stamp = item.get("trade_time")
+            if not isinstance(stamp, str) or len(stamp) not in (12, 14) or not stamp.isdigit():
+                return
+            stamps.add(stamp)
+    if not stamps:
         return
-
-    # 1. 从标的行情中探测有效交易日和收盘状态
-    all_etfs = (payload.get("nasdaq100_etfs") or []) + (payload.get("sp500_etfs") or []) + (payload.get("sector_etfs") or [])
-    if not all_etfs:
+    days = set()
+    for stamp in stamps:
+        try:
+            moment = datetime.fromisoformat(stamp[:8] + "T" + stamp[8:])
+        except ValueError:
+            return
+        if moment.hour < 15 or moment.weekday() >= 5:
+            return
+        days.add(moment.date())
+    if len(days) != 1:
         return
-
-    trade_date = ""
-    is_closed = False
-
-    for item in all_etfs:
-        tt = item.get("trade_time") or ""
-        # 腾讯行情时间格式示例: "20261016161436" (14位)
-        if len(tt) >= 8 and tt[:8].isdigit():
-            trade_date = f"{tt[0:4]}-{tt[4:6]}-{tt[6:8]}"
-            if len(tt) >= 12 and tt[8:12].isdigit():
-                hour_min = int(tt[8:12])
-                if hour_min >= 1500:
-                    is_closed = True
-            break
-
-    # 容错：若未提取到 trade_time，则基于系统时间判定（工作日15点之后）
-    if not trade_date:
-        now_lt = time.localtime()
-        if now_lt.tm_wday < 5:
-            trade_date = time.strftime("%Y-%m-%d", now_lt)
-            if now_lt.tm_hour >= 15:
-                is_closed = True
-
-    # 仅在确认收盘且日期有效时归档
-    if not trade_date or not is_closed:
-        return
-
+    trade_date = days.pop().isoformat()
     with file_lock(HISTORY_FILE):
         _record_closed_day(payload, trade_date)
 
 
 def _record_closed_day(payload, trade_date):
-    # 2. 读取现有历史记录
-    history_data = {}
-    if os.path.exists(HISTORY_FILE):
-        try:
-            history_data = read_json(HISTORY_FILE)
-        except Exception as e:
-            print(f"[Warning] Failed to load history file: {e}", file=sys.stderr)
-            history_data = {}
-
-    # 3. 幂等检查：今日已归档则直接返回，不重复写
+    try:
+        revision, days = _known_days
+        if trade_date in days and revision and revision == history_revision():
+            return
+        history_data = _load_history()
+    except Exception as exc:
+        print(f"[Warning] 保留无法读取的原档案: {exc}", file=sys.stderr)
+        return
     if trade_date in history_data:
         return
 
-    # 4. 组装归档条目
     macro = payload.get("macro", {})
-    min_nas = macro.get("min_premium_etf")
-    min_sp = macro.get("sp500_min_premium_etf")
 
-    def build_etf_record(etf, category):
-        return {
-            "code": etf.get("code"),
-            "name": etf.get("name"),
-            "category": category,
-            "close": etf.get("price"),
-            "open": etf.get("open"),
-            "high": etf.get("high"),
-            "low": etf.get("low"),
-            "iopv": etf.get("iopv"),
-            "premium": etf.get("est_premium"),
-            "change_pct": etf.get("change_pct"),
-            "amount_wan": etf.get("amount_wan")
-        }
+    def best(key):
+        item = macro.get(key)
+        if item:
+            return {"code": item["code"], "name": item["name"], "premium": item.get("est_premium"),
+                    "close": item.get("price"), "iopv": item.get("iopv")}
 
-    etfs_archive = []
-    for x in (payload.get("nasdaq100_etfs") or []):
-        etfs_archive.append(build_etf_record(x, "nasdaq100"))
-
-    for x in (payload.get("sector_etfs") or []):
-        etfs_archive.append(build_etf_record(x, "nasdaq_tech"))
-
-    for x in (payload.get("sp500_etfs") or []):
-        etfs_archive.append(build_etf_record(x, "sp500"))
-
+    fields = ("code", "name", "open", "high", "low", "iopv", "change_pct", "amount_wan")
     record = {
         "date": trade_date,
         "archive_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "macro": {
             "nasdaq_avg_premium": macro.get("avg_premium"),
             "sp500_avg_premium": macro.get("sp500_avg_premium"),
-            "nasdaq_best": {
-                "code": min_nas["code"],
-                "name": min_nas["name"],
-                "premium": min_nas.get("est_premium"),
-                "close": min_nas.get("price"),
-                "iopv": min_nas.get("iopv")
-            } if min_nas else None,
-            "sp500_best": {
-                "code": min_sp["code"],
-                "name": min_sp["name"],
-                "premium": min_sp.get("est_premium"),
-                "close": min_sp.get("price"),
-                "iopv": min_sp.get("iopv")
-            } if min_sp else None,
+            "nasdaq_best": best("min_premium_etf"),
+            "sp500_best": best("sp500_min_premium_etf"),
         },
-        "etfs": etfs_archive
+        "etfs": [
+            {**{key: item.get(key) for key in fields}, "category": category,
+             "close": item.get("price"), "premium": item.get("est_premium")}
+            for group, category in GROUPS for item in payload.get(group) or []
+        ],
     }
 
-    # 5. 原子安全写入
+    # 原子安全写入
     history_data[trade_date] = record
     try:
         write_json(HISTORY_FILE, history_data, ensure_ascii=False, indent=2)
@@ -146,7 +125,8 @@ def _record_closed_day(payload, trade_date):
 
 def read_history(days_limit=None):
     try:
-        history = read_json(HISTORY_FILE, default={})
+        with file_lock(HISTORY_FILE):
+            history = _load_history()
     except Exception as exc:
         print(f"[Error] Reading history file: {exc}", file=sys.stderr)
         history = {}
@@ -158,7 +138,11 @@ def read_history(days_limit=None):
 
 def has_archived_date(day):
     try:
-        return day in read_json(HISTORY_FILE, default={})
+        with file_lock(HISTORY_FILE):
+            revision, days = _known_days
+            if revision and revision == history_revision():
+                return day in days
+            return day in _load_history()
     except Exception:
         return False
 

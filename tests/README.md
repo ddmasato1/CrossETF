@@ -1,6 +1,6 @@
 # 测试目录
 
-测试按功能分组，使用 Python 3.11 标准库；上游由 mock 模拟，档案使用临时目录。
+v1.10.0 共 60 项回归，包含 12 项综合验收、5 项行情并发检查、43 项 unittest 测试。使用 Python 3.11 标准库和 Node.js 内置模块，无需安装依赖。上游由 mock 模拟，HTTP 检查使用本机临时端口。
 
 | 目录 | 覆盖内容 |
 | --- | --- |
@@ -27,3 +27,16 @@ python3 -m tests.market.test_market_concurrency
 ```
 
 测试文件中的模块导入和 mock 目标必须使用 `app.*` 的实际业务模块路径。不要直接运行嵌套目录中的 `.py` 文件，也不要为测试修改 `sys.path`。开发期间按约定不逐次运行测试。
+
+## 属性测试与性能复测
+
+集中测试会发现各目录的 `test_properties.py`。页面用例沿用现有 Node.js，执行实际 setup 和排序、测算逻辑，无 npm 依赖。覆盖映射、反例与测量方法见[验证记录](../docs/performance-invariants.md)。
+
+```bash
+python3 -m tests.benchmark
+python3 -m tests.benchmark --http
+```
+
+第二条包含本机临时端口的 HTTP 往返。对照旧版时，将相同的 tests/benchmark.py 放入旧版临时副本，分别从各自根目录运行。基准只在临时目录写入模拟档案。
+
+浏览器验证独立运行。执行 `python3 -m tests.preview`，在隔离的浏览器上下文打开输出的本机地址，运行 [browser.js](browser.js)。该脚本会在预览页切换主题和详情偏好。Vue 和 Tailwind 沿用项目 CDN。完成后按 Ctrl+C 关闭预览。

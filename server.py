@@ -8,24 +8,59 @@ import sys
 import threading
 import time
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from socketserver import ThreadingMixIn
+from http.server import ThreadingHTTPServer as ThreadedHTTPServer, BaseHTTPRequestHandler
 
 from app.core.config import APP_VERSION, BIND_ADDRESS, PORT, CURRENT_DIR
+from app.core.storage import file_lock
+from app.market import history as archive
 from app.market.history import ensure_data_storage, read_history, read_history_bytes
 from app.market.quotes import get_market_data, discover_etfs_online, refresh_symbols, start_daily_collector_daemon
 from app.signals.nasdaq import get_fear_greed_data, get_valuation_data, get_nasdaq_dca_data, dca_evaluator_daemon
 
 
-class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
-    """支持多线程并发请求的HTTP服务器。"""
-    daemon_threads = True
+_quotes_response = (None, None)
+_history_response = (None, None, None)
+
+
+def encode(data, allow_nan=False):
+    return json.dumps(data, ensure_ascii=False, allow_nan=allow_nan).encode("utf-8")
+
+
+def quotes_response():
+    """每次行情刷新发布新对象。只复用同一快照的不可变字节。"""
+    global _quotes_response
+    payload = get_market_data()
+    previous, body = _quotes_response
+    if previous is not payload:
+        body = encode(payload)
+        _quotes_response = payload, body
+    return body
+
+
+def history_response(days, count_only):
+    """只保留一版完整档案和天数。限天查询独立处理，避免按 URL 无限缓存。"""
+    global _history_response
+    path = archive.HISTORY_FILE
+    with file_lock(path):
+        revision = None
+        if not days or days < 0:
+            revision = archive.history_revision()
+            previous, full, count = _history_response
+            if revision and previous == revision:
+                return count if count_only else full
+        rows = read_history(days)
+        summary = {"code": 200, "version": APP_VERSION, "total_days": len(rows)}
+        count = encode(summary)
+        full = encode({**summary, "data": rows}, allow_nan=True)
+        if revision and rows:
+            _history_response = revision, full, count
+        return count if count_only else full
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
     def send_json(self, data, status=200, *, cors=True,
                   cache_control="no-cache, no-store, must-revalidate", allow_nan=True):
-        content = json.dumps(data, ensure_ascii=False, allow_nan=allow_nan).encode("utf-8")
+        content = data if isinstance(data, bytes) else encode(data, allow_nan)
         self.send_content(content, "application/json; charset=utf-8", status,
                           cors=cors, cache_control=cache_control)
 
@@ -49,7 +84,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
         if req_path == "/api/quotes":
-            self.send_json(get_market_data())
+            self.send_json(quotes_response())
             return
 
         if req_path in ["/api/fear-greed", "/api/fear-greed/"]:
@@ -87,9 +122,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 days_limit = int(query.get("days", [""])[0])
             except ValueError:
                 days_limit = None
-            history = read_history(days_limit)
-            self.send_json({"code": 200, "version": APP_VERSION,
-                            "total_days": len(history), "data": history})
+            self.send_json(history_response(days_limit, query.get("view") == ["count"]))
             return
 
         if req_path in ["/api/history/download", "/api/history/download/"]:
